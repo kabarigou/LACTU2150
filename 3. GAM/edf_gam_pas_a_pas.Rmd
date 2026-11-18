@@ -1,0 +1,369 @@
+---
+title: "Comprendre les degrés de liberté effectifs dans les GAM"
+subtitle: "Du modèle linéaire au GAM de Poisson"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5)
+```
+
+# Objectifs
+
+Le but de ce document est d'expliquer :
+
+1. ce qu'est la trace d'une matrice et son lien avec les degrés de liberté
+   d'une régression linéaire ;
+2. pourquoi la pénalisation peut donner un nombre **non entier** de degrés
+   de liberté effectifs (EDF) ;
+3. comment interpréter les EDF dans le résumé d'un GAM de Poisson.
+
+Les données sont simulées : aucun fichier externe n'est nécessaire.
+Les exemples utilisent `splines`, inclus dans R, et le package `mgcv`.
+Pour produire le document HTML, les packages `rmarkdown` et `knitr` sont
+également nécessaires.
+
+```{r packages}
+library(splines)
+library(mgcv)
+```
+
+# 1. Modèle linéaire : une matrice qui ajuste les données
+
+Considérons le modèle $Y_i=\beta_0+\beta_1 x_i+\varepsilon_i$. Les moindres
+carrés estiment les coefficients puis calculent les valeurs ajustées
+$\widehat{\boldsymbol y}$. On peut écrire ces deux opérations en une seule :
+
+$$
+\widehat{\boldsymbol y}=H\boldsymbol y,
+\qquad
+H=X(X^\top X)^{-1}X^\top,
+$$
+
+où $X$ est la matrice des variables explicatives, incluant une colonne de 1
+pour l'intercept. La matrice $H$ est appelée **matrice d'ajustement**.
+Dans cette section, on suppose que les colonnes de $X$ sont linéairement
+indépendantes.
+
+## 1.1 Qu'est-ce qu'une trace ?
+
+La **trace** d'une matrice carrée est la somme de ses éléments diagonaux.
+Par exemple :
+
+```{r trace-example}
+A <- matrix(c(0.4, 0.1, 0.1, 0.5), nrow = 2)
+A
+diag(A)
+sum(diag(A))  # trace : 0.4 + 0.5 = 0.9
+```
+
+La trace de $H$ est particulièrement intéressante. Comme
+$\widehat y_i=\sum_j h_{ij}y_j$, l'élément diagonal $h_{ii}$ mesure
+l'influence de $y_i$ sur sa propre valeur ajustée, lorsque les autres
+observations restent fixes. La trace additionne ces influences :
+
+$$
+\operatorname{tr}(H)=\sum_{i=1}^{n} h_{ii}.
+$$
+
+Pour les moindres carrés ordinaires, cette somme est égale au nombre de
+coefficients estimés, intercept compris. Elle mesure les **degrés de liberté
+utilisés par l'ajustement**. Attention : les degrés de liberté *résiduels*
+valent $n-\operatorname{tr}(H)$, ce n'est pas la même quantité.
+
+## 1.2 Exemple numérique
+
+```{r linear-model}
+set.seed(2150)
+n <- 100
+x <- seq(0, 1, length.out = n)
+y <- 1 + 2 * x + rnorm(n, sd = 0.25)
+donnees <- data.frame(x, y)
+
+mod_lm <- lm(y ~ x, data = donnees)
+X <- model.matrix(mod_lm)
+H <- X %*% solve(crossprod(X), t(X))
+
+data.frame(
+  nombre_observations = n,
+  nombre_coefficients = ncol(X),
+  trace_H = sum(diag(H)),
+  df_residuels = df.residual(mod_lm)
+)
+max(abs(drop(H %*% y) - fitted(mod_lm))) # différence numérique proche de 0
+```
+
+La trace vaut 2 : le modèle utilise un degré de liberté pour l'intercept et
+un pour la pente. L'égalité entre $H\boldsymbol y$ et les valeurs ajustées
+par `lm()` vérifie la formule.
+
+Deux cas extrêmes aident à interpréter cette somme :
+
+* **Une moyenne uniquement :** chaque valeur ajustée est $\bar y$ ; chaque
+  $h_{ii}=1/n$, donc la trace vaut 1.
+* **Une valeur ajustée par observation :** $H=I_n$, donc la trace vaut $n$.
+  Les données sont reproduites exactement, mais cela ne garantit pas de
+  bonnes prédictions hors échantillon.
+
+```{r trace-extremes}
+H_moyenne <- matrix(1 / n, nrow = n, ncol = n)
+H_identite <- diag(n)
+c(moyenne = sum(diag(H_moyenne)), interpolation = sum(diag(H_identite)))
+```
+
+# 2. Modèle linéaire pénalisé : des degrés de liberté non entiers
+
+## 2.1 Pourquoi pénaliser ?
+
+Pour représenter une relation non linéaire, nous construisons une matrice
+$X$ avec plusieurs fonctions de base de spline. On estime leurs coefficients
+en minimisant, dans cet exemple,
+
+$$
+\|\boldsymbol y-X\boldsymbol\beta\|^2
++\lambda\boldsymbol\beta^\top S\boldsymbol\beta.
+$$
+
+Le premier terme mesure le mauvais ajustement ; le deuxième pénalise les
+coefficients. Ici, $S$ est diagonale : l'intercept n'est pas pénalisé, mais
+les autres coefficients le sont. Cette pénalité de type *ridge* rend le
+calcul facile à comprendre. Ce n'est **pas** la pénalité de différences
+secondes des P-splines des diapositives : différentes pénalités sont
+possibles, et le choix de $S$ importe.
+
+Pour une valeur fixée de $\lambda\geq 0$, on obtient :
+
+$$
+\widehat{\boldsymbol\beta}_\lambda
+=(X^\top X+\lambda S)^{-1}X^\top\boldsymbol y,
+\qquad
+\widehat{\boldsymbol y}=H_\lambda\boldsymbol y,
+$$
+$$
+H_\lambda=X(X^\top X+\lambda S)^{-1}X^\top,
+\qquad
+\operatorname{EDF}_{\rm total}=\operatorname{tr}(H_\lambda).
+$$
+
+Si $\lambda=0$ et si $X$ est de plein rang, on retrouve la régression non
+pénalisée. Quand $\lambda$ augmente, les coefficients pénalisés sont
+davantage réduits et la flexibilité effective diminue. L'intercept n'est pas
+pénalisé : dans cet exemple, l'EDF tend vers 1 lorsque $\lambda$ devient
+très grand.
+
+## 2.2 Une illustration avec des splines
+
+```{r penalized-setup}
+set.seed(2151)
+n <- 150
+x <- seq(0, 1, length.out = n)
+y <- 1 + sin(2 * pi * x) + rnorm(n, sd = 0.25)
+
+# Base de spline naturelle à 8 colonnes, plus une colonne d'intercept.
+B <- ns(x, df = 8)
+X <- cbind(intercept = 1, B)
+S <- diag(c(0, rep(1, ncol(B))))
+
+ajuster_penalise <- function(lambda) {
+  XtX <- crossprod(X)
+  beta <- solve(XtX + lambda * S, crossprod(X, y))
+  H <- X %*% solve(XtX + lambda * S, t(X))
+  list(beta = drop(beta), ajuste = drop(X %*% beta),
+       edf = sum(diag(H)))
+}
+
+lambdas <- c(0, 0.1, 1, 10, 1000)
+ajustements <- lapply(lambdas, ajuster_penalise)
+data.frame(lambda = lambdas,
+           edf_total = sapply(ajustements, function(a) a$edf))
+```
+
+La base comprend `r ncol(X)` coefficients, intercept inclus. Sans
+pénalisation, l'EDF total vaut donc `r ncol(X)`. Avec une pénalisation
+positive, l'EDF peut être fractionnaire : chaque direction pénalisée
+contribue partiellement à la flexibilité. 
+
+```{r penalized-plot}
+plot(x, y, col = "grey75", pch = 16, cex = 0.6,
+     xlab = "x", ylab = "y", main = "Effet de la pénalisation")
+couleurs <- c("firebrick", "darkorange", "forestgreen",
+              "dodgerblue3", "purple")
+for (i in seq_along(lambdas)) {
+  lines(x, ajustements[[i]]$ajuste, col = couleurs[i], lwd = 2)
+}
+legend("topright",
+       legend = sprintf("lambda = %s ; EDF = %.2f",
+                        lambdas, sapply(ajustements, function(a) a$edf)),
+       col = couleurs, lwd = 2, cex = 0.75, bg = "white")
+```
+
+## 2.3 Pourquoi la trace peut-elle être fractionnaire ?
+
+Dans un exemple simplifié, imaginons quatre directions indépendantes de la
+base : une direction non pénalisée et trois directions pénalisées. Leurs
+contributions à l'EDF pourraient être
+
+$$
+1,\qquad \frac{1}{1+\lambda},\qquad
+\frac{1}{1+4\lambda},\qquad \frac{1}{1+9\lambda}.
+$$
+
+Pour $\lambda=1$ :
+
+```{r edf-toy}
+lambda <- 1
+contributions <- c(1, 1 / (1 + lambda),
+                   1 / (1 + 4 * lambda), 1 / (1 + 9 * lambda))
+contributions
+sum(contributions)
+```
+
+On obtient $1+0.5+0.2+0.1=1.8$. Ces nombres sont choisis pour illustrer
+le mécanisme : ils ne sont pas les contributions de la spline ajustée
+ci-dessus. Dans cet exemple, chaque direction pénalisée contribue entre 0
+et 1 ; une contribution proche de 0 correspond à une direction fortement
+réduite. La trace additionne ces contributions.
+
+Pour des P-splines, la pénalité peut prendre la forme
+$\boldsymbol\beta^\top D_2^\top D_2\boldsymbol\beta$, où $D_2$ calcule les
+différences secondes entre coefficients adjacents. La même idée d'EDF
+s'applique, mais les directions non pénalisées dépendent de la pénalité.
+En particulier, leur dimension n'est pas nécessairement égale à 1.
+
+# 3. GAM de Poisson : des EDF pour les fonctions lissées
+
+## 3.1 Modèle et données simulées
+
+On modélise le nombre de sinistres $N_i$ pendant une durée d'exposition
+$d_i>0$ :
+
+$$
+N_i\sim\operatorname{Poisson}(\mu_i),\qquad
+\log(\mu_i)=\log(d_i)+\beta_0+f_1(\mathrm{DriverAge}_i)
++f_2(\mathrm{CarAge}_i).
+$$
+
+Le terme $\log(d_i)$ est un **offset** : son coefficient est fixé à 1.
+Ainsi, $\exp(\beta_0+f_1+f_2)$ est le taux attendu par unité d'exposition,
+et $\mu_i$ est le nombre attendu pendant l'exposition $d_i$.
+Chaque fonction $f_j$ est représentée par une base et pénalisée. Les
+fonctions sont généralement centrées pour distinguer leurs effets de
+l'intercept.
+
+```{r simulate-poisson}
+set.seed(2152)
+n <- 4000
+assurance <- data.frame(
+  DriverAge = runif(n, 18, 85),
+  CarAge = runif(n, 0, 20),
+  Exposure = runif(n, 0.25, 1)
+)
+avec_risque <- with(assurance,
+  -2.4 + 0.85 * exp(-(DriverAge - 18) / 10) +
+    0.25 * sin(CarAge / 4))
+assurance$ClaimNb <- rpois(n, assurance$Exposure * exp(avec_risque))
+head(assurance)
+```
+
+```{r poisson-gam}
+mod_gam <- gam(ClaimNb ~ s(DriverAge, k = 10) + s(CarAge, k = 10) +
+                 offset(log(Exposure)),
+               family = poisson(link = "log"), method = "REML",
+               data = assurance)
+summary(mod_gam)
+```
+
+La table « Approximate significance of smooth terms » fournit un EDF par
+fonction lissée. La valeur est obtenue à partir de la matrice d'influence
+du **modèle complet** ; ce n'est pas simplement le nombre de colonnes
+utilisées pour chaque base.
+
+```{r extract-edf}
+table_lissages <- summary(mod_gam)$s.table
+table_lissages[, c("edf", "p-value"), drop = FALSE]
+data.frame(
+  EDF_intercept = sum(mod_gam$edf[1]),
+  EDF_lissages = sum(table_lissages[, "edf"]),
+  EDF_total = sum(mod_gam$edf)
+)
+```
+
+Dans cet exemple, il n'y a qu'un terme paramétrique : l'intercept. L'EDF
+total est la somme de l'EDF de l'intercept et des EDF des deux lissages,
+à l'arrondi près.
+
+* Un EDF proche de 1 est compatible avec un effet approximativement linéaire
+  pour ces lissages unidimensionnels.
+* Un EDF plus élevé indique davantage de flexibilité effective, pas un
+  nombre précis de pics ou d'inflexions.
+* La $p$-valeur affichée teste approximativement l'absence de l'effet
+  lissé, et non spécifiquement l'hypothèse de linéarité.
+
+```{r poisson-smooths, fig.width=9, fig.height=4}
+par(mfrow = c(1, 2))
+plot(mod_gam, pages = 1, shade = TRUE, residuals = FALSE)
+```
+
+Les courbes montrent les effets sur l'échelle du **logarithme du taux**,
+avec des bandes d'incertitude approximatives. 
+
+## 3.2 Comment interpréter l'EDF dans un GAM de Poisson ?
+
+Comme dans le modèle linéaire pénalisé, l'EDF mesure la flexibilité
+effectivement utilisée après pénalisation.
+
+Le calcul dans un GAM de Poisson est toutefois plus complexe : il tient
+compte de la distribution de Poisson et utilise une matrice d'influence
+pondérée. Nous ne détaillons pas ce calcul ici ; le logiciel `mgcv`
+l'effectue lors de l'ajustement.
+
+En pratique, on lit les EDF dans le résumé du modèle :
+
+```{r edf-lecture}
+summary(mod_gam)$s.table[, "edf"]
+```
+
+## 3.3 Dimension de base et pénalisation
+
+Dans `s(DriverAge, k = 10)`, $k$ fixe la dimension de la base disponible,
+et non directement l'EDF choisi ni nécessairement le nombre de nœuds. Pour
+les lissages unidimensionnels usuels avec contrainte de centrage, l'EDF
+maximal est généralement proche de $k-1$. La pénalisation choisie lors de
+l'ajustement détermine combien de cette flexibilité est effectivement
+utilisé.
+
+Un $k$ trop petit peut empêcher le modèle de représenter une forme utile.
+Un $k$ plus grand ne conduit pas automatiquement à un surajustement : la
+pénalisation joue également un rôle. On peut examiner les diagnostics et
+comparer les résultats après augmentation de $k$ :
+
+```{r k-check, fig.width=8, fig.height=6}
+set.seed(2153)  # le diagnostic k-index utilise un rééchantillonnage
+gam.check(mod_gam)
+mod_gam_k20 <- gam(ClaimNb ~ s(DriverAge, k = 20) + s(CarAge, k = 20) +
+                     offset(log(Exposure)),
+                   family = poisson(link = "log"), method = "REML",
+                   data = assurance)
+cbind(k10 = summary(mod_gam)$s.table[, "edf"],
+      k20 = summary(mod_gam_k20)$s.table[, "edf"])
+```
+
+Un `k-index` faible ou une EDF proche de sa limite peut inciter à essayer
+un $k$ plus grand. Ces diagnostics ne sont pas une preuve à eux seuls :
+on examine aussi les courbes et la performance prédictive sur des données
+non utilisées pour l'ajustement.
+
+# 4. À retenir
+
+* La trace est la somme de la diagonale d'une matrice.
+* En régression linéaire non pénalisée, la trace de la matrice d'ajustement
+  est le nombre de coefficients estimés, si le modèle est identifiable.
+* Avec une pénalisation, la trace mesure la flexibilité **effective** et
+  peut être non entière.
+* $k$ limite la dimension de la base ; l'EDF indique la flexibilité
+  effectivement utilisée après pénalisation.
