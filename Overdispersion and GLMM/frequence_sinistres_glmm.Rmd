@@ -1,0 +1,290 @@
+---
+title: "Fréquence des sinistres : modèles de Poisson, GEE et GLMM"
+output:
+  html_document:
+    toc: true
+---
+
+```{r configuration, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE)
+```
+
+## Objectif
+
+Nous comparons six modèles de fréquence des sinistres :
+
+1. Régression de Poisson classique ;
+2. Régression quasi-Poisson ;
+3. GEE avec corrélation de travail indépendante ;
+4. GEE avec corrélation de travail échangeable ;
+5. GEE avec corrélation de travail non structurée ;
+6. GLMM de Poisson avec intercept aléatoire par police.
+
+Les données `fremotor2freq9907b` du package **CASdatasets** décrivent un
+portefeuille automobile entre 1999 et 2007. Une ligne correspond à une année
+d'observation d'une police. Certaines polices ne sont pas observées pendant
+toute la période.
+
+Les variables utilisées sont le nombre de sinistres (`NbClaim`), l'exposition
+en années (`Expo`), l'année (`Year`), l'usage du véhicule (`Usage`), le type
+de véhicule (`VehType`) et sa puissance (`VehPower`). La variable `IDpol`
+identifie la police.
+
+Les packages manquants sont installés si nécessaire :
+
+```{r installation}
+packages <- c("rmarkdown", "knitr", "geepack", "lme4", "xts", "zoo")
+manquants <- packages[!vapply(packages, requireNamespace, logical(1),
+                             quietly = TRUE)]
+if (length(manquants) > 0) {
+  install.packages(manquants, repos = "https://cloud.r-project.org")
+}
+if (!requireNamespace("CASdatasets", quietly = TRUE)) {
+  install.packages("CASdatasets",
+                   repos = c("https://cas.uqam.ca/pub/",
+                             "https://cloud.r-project.org"),
+                   type = "source")
+}
+```
+
+## Données
+
+Nous conservons les lignes complètes, puis les polices observées durant les
+neuf années, pour que les six modèles utilisent les mêmes observations. Nous
+vérifions ensuite que l'exposition est strictement positive : l'offset
+`log(Expo)` n'est pas défini pour une exposition nulle. Les sinistres doivent
+être des nombres entiers positifs ou nuls.
+
+```{r donnees}
+library(CASdatasets)
+library(geepack)
+library(lme4)
+
+data("fremotor2freq9907b", package = "CASdatasets")
+variables <- c("IDpol", "Year", "NbClaim", "Expo",
+               "Usage", "VehType", "VehPower")
+dat <- fremotor2freq9907b[, variables]
+
+n_depart <- nrow(dat)
+dat <- dat[complete.cases(dat), ]
+n_completes <- nrow(dat)
+stopifnot(!anyDuplicated(dat[c("IDpol", "Year")]))
+
+presence <- table(
+  dat$IDpol,
+  factor(as.character(dat$Year), levels = as.character(1999:2007))
+)
+
+polices_completes <- rownames(presence)[rowSums(presence > 0) == 9]
+length(polices_completes)
+
+dat <- droplevels(dat[dat$IDpol %in% polices_completes, ])
+cat("Lignes exclues pour valeurs manquantes :", n_depart - n_completes, "\n")
+cat("Lignes exclues pour suivi incomplet :", n_completes - nrow(dat), "\n")
+
+stopifnot(nrow(dat) > 0, all(dat$Expo > 0),
+          all(dat$NbClaim >= 0),
+          all(dat$NbClaim == floor(dat$NbClaim)))
+
+dat <- droplevels(dat)
+dat$Year <- factor(dat$Year)
+dat$Usage <- factor(dat$Usage)
+dat$VehType <- factor(dat$VehType)
+dat$VehPower <- factor(dat$VehPower)
+dat$IDpol <- factor(dat$IDpol)
+
+cat("Nombre de lignes :", nrow(dat), "\n")
+cat("Nombre de polices :", nlevels(dat$IDpol), "\n")
+cat("Sinistres par année d'exposition :",
+    sum(dat$NbClaim) / sum(dat$Expo), "\n")
+table(table(dat$IDpol))
+```
+
+
+Les catégories de `Usage`, `VehType` et `VehPower` sont anonymisées. La
+première catégorie de chaque facteur est la référence :
+
+```{r references}
+levels(dat$Year)
+levels(dat$Usage)
+levels(dat$VehType)
+levels(dat$VehPower)
+```
+
+## Modèle de fréquence
+
+Pour la police \(i\) et l'année \(t\), on écrit pour les GLM et les GEE :
+
+\[
+E(N_{it}\mid X_{it}) = \mu_{it}, \qquad
+\log(\mu_{it}) = \log(\mathrm{Expo}_{it}) + X_{it}^{T}\beta.
+\]
+
+L'offset ajuste le nombre attendu de sinistres à la durée d'exposition. Pour
+une catégorie explicative, l'exponentielle de son coefficient donne un
+**rapport de fréquences** par rapport à la catégorie de référence, toutes
+choses égales par ailleurs.
+
+```{r formule}
+formule <- NbClaim ~ Year + Usage + VehType + VehPower + offset(log(Expo))
+```
+
+## Poisson et quasi-Poisson
+
+Le modèle de Poisson suppose que la variance conditionnelle est égale à la
+moyenne. Le modèle quasi-Poisson autorise une variance proportionnelle à la
+moyenne. Il donne ici les mêmes coefficients que Poisson, mais ajuste les
+erreurs standards à la dispersion estimée.
+
+Les erreurs standards habituelles de ces deux GLM ne tiennent pas compte de la
+dépendance entre les observations d'une même police.
+
+```{r glm}
+mod_pois <- glm(formule, family = poisson(link = "log"), data = dat)
+mod_quasi <- glm(formule, family = quasipoisson(link = "log"), data = dat)
+stopifnot(mod_pois$converged, mod_quasi$converged,
+          !anyNA(coef(mod_pois)), !anyNA(coef(mod_quasi)))
+
+dispersion <- sum(residuals(mod_pois, type = "pearson")^2) /
+  df.residual(mod_pois)
+cat("Dispersion de Pearson :", dispersion, "\n")
+cat("Dispersion quasi-Poisson :", summary(mod_quasi)$dispersion, "\n")
+```
+
+Une dispersion supérieure à 1 suggère une surdispersion ; elle ne permet pas
+à elle seule d'en déterminer la cause.
+
+## Modèles GEE
+
+Les GEE estiment les effets moyens dans la population tout en tenant compte du
+regroupement des observations par police. 
+
+* **Indépendance** : la corrélation de travail entre années est nulle.
+* **Échangeable** : une même corrélation de travail est utilisée pour toutes
+  les paires d'années d'une police.
+* **Non structurée** : une corrélation de travail distincte est estimée pour
+  chaque paire d'années.
+
+Pour `geeglm`, les lignes d'une même police doivent être consécutives.
+La variable `vague` indique l'année civile. Ici, les données ont été limitées
+aux polices observées pendant les neuf années.
+
+```{r preparation-gee}
+dat$vague <- match(as.character(dat$Year), as.character(1999:2007))
+stopifnot(!anyNA(dat$vague),
+          length(unique(dat$vague)) == 9,
+          max(table(dat$IDpol)) == 9,
+          !anyDuplicated(dat[c("IDpol", "Year")]))
+dat <- dat[order(dat$IDpol, dat$vague), ]
+```
+
+La structure non structurée estime jusqu'à 36 corrélations. Elle peut demander
+beaucoup de mémoire et ne pas converger. Il faut examiner les avertissements
+et les estimations avant de les interpréter.
+
+```{r gee}
+gee_ind <- geeglm(formule, id = IDpol, waves = vague, data = dat,
+                  family = poisson(link = "log"),
+                  corstr = "independence", std.err = "san.se")
+
+gee_ech <- geeglm(formule, id = IDpol, waves = vague, data = dat,
+                  family = poisson(link = "log"),
+                  corstr = "exchangeable", std.err = "san.se")
+
+gee_non <- geeglm(formule, id = IDpol, waves = vague, data = dat,
+                  family = poisson(link = "log"),
+                  corstr = "unstructured", std.err = "san.se")
+```
+
+La corrélation échangeable estimée et les corrélations non structurées sont :
+
+```{r correlations}
+gee_ech$geese$alpha
+gee_non$geese$alpha
+```
+
+Une corrélation de travail échangeable n'est **pas** un effet aléatoire.
+
+## GLMM de Poisson
+
+Le GLMM ajoute un intercept aléatoire \(b_i\) propre à chaque police :
+
+\[
+N_{it} \mid X_{it}, b_i \sim \mathrm{Poisson}(\mu_{it}), \qquad
+\log(\mu_{it}) = \log(\mathrm{Expo}_{it}) + X_{it}^{T}\beta + b_i,
+\qquad b_i \sim \mathcal{N}(0,\sigma_b^2).
+\]
+
+Les observations d'une police sont supposées indépendantes conditionnellement
+à son effet aléatoire et aux covariables. Cet effet, supposé indépendant des
+covariables, représente une hétérogénéité persistante entre polices et induit
+une dépendance entre leurs années. 
+
+```{r glmm}
+mod_glmm <- glmer(
+  update(formule, . ~ . + (1 | IDpol)),
+  data = dat,
+  family = poisson(link = "log"),
+  nAGQ = 0
+)
+stopifnot(!anyNA(fixef(mod_glmm)))
+
+summary(mod_glmm)
+cat("Variance de l'intercept aléatoire :",
+    as.numeric(VarCorr(mod_glmm)$IDpol[1, 1]), "\n")
+cat("Ajustement singulier :", isSingular(mod_glmm), "\n")
+```
+
+Il faut examiner les avertissements de convergence et la singularité avant
+d'interpréter le modèle. Une variance estimée proche de zéro indique que
+l'intercept aléatoire est peu étayé par les données.
+
+## Comparaison des coefficients
+
+Le tableau présente les coefficients sur l'échelle logarithmique et leurs
+erreurs standards. 
+
+```{r comparaison}
+modeles <- list(Poisson = mod_pois, Quasi_Poisson = mod_quasi,
+                GEE_indep = gee_ind, GEE_echangeable = gee_ech,
+                GEE_non_structure = gee_non, GLMM = mod_glmm)
+
+coefficients <- function(modele) {
+  if (inherits(modele, "merMod")) fixef(modele) else coef(modele)
+}
+termes <- names(coef(mod_pois))
+stopifnot(all(vapply(modeles,
+                     function(m) identical(names(coefficients(m)), termes),
+                     logical(1))))
+comparaison <- data.frame(Terme = termes)
+for (nom in names(modeles)) {
+  modele <- modeles[[nom]]
+  comparaison[[paste0(nom, "_coef")]] <- unname(coefficients(modele))
+  comparaison[[paste0(nom, "_SE")]] <- unname(sqrt(diag(vcov(modele))))
+}
+knitr::kable(comparaison, digits = 4)
+```
+
+On s'attend à des coefficients presque identiques pour Poisson,
+quasi-Poisson et GEE indépendant, mais leurs erreurs standards peuvent
+différer. Les coefficients des deux autres GEE peuvent aussi différer, car
+leur corrélation de travail modifie les équations d'estimation.
+
+Pour afficher le détail d'un modèle ou obtenir les rapports de fréquences :
+
+```{r interpretation, eval=FALSE}
+summary(gee_ech)
+exp(coef(gee_ech))
+summary(mod_glmm)
+exp(fixef(mod_glmm))
+```
+
+
+## Points à noter
+
+* Le quasi-Poisson traite la dispersion, mais ne modélise pas la corrélation
+  entre années d'une même police.
+* Le GLMM modélise explicitement l'hétérogénéité entre polices au moyen d'un
+  effet aléatoire et donne des effets conditionnels à celui-ci.
+* L'AIC classique ne permet pas de comparer directement les six modèles :
+  le quasi-Poisson et les GEE ne sont pas des modèles à vraisemblance complète.
