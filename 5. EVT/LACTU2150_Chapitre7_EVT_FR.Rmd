@@ -1,0 +1,404 @@
+---
+title: "LACTU2150 - Chapitre 7 : Modèles de valeurs extrêmes"
+subtitle: "Séance R : des diagnostics de queue à la tarification de la réassurance"
+author: "Karim Barigou"
+lang: fr
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_download: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 8, fig.height = 4.5, fig.align = "center", out.width = "85%"
+)
+```
+
+# Avant de commencer {-}
+
+**Objectifs.** À la fin de cette séance, vous devriez être capables de
+
+1. reconnaître les trois types de comportement de queue (Fréchet, Gumbel, Weibull) ;
+2. utiliser des outils graphiques (QQ-plots, fonction d'excès moyen, graphique de Hill, graphique de $\hat\xi(u)$) pour détecter une queue lourde et choisir un seuil ;
+3. ajuster une loi de Pareto généralisée (GPD) par maximum de vraisemblance et évaluer la qualité de l'ajustement ;
+4. calculer la Value-at-Risk, l'Expected Shortfall, des niveaux de retour et la prime pure d'une tranche en excédent de sinistre, **y compris au-delà du plus grand sinistre observé**.
+
+**Packages.** Exécutez une fois le bloc ci-dessous pour installer ce qui manque.
+`CASdatasets` n'est **pas sur le CRAN** : il s'installe depuis le dépôt de ses auteurs
+(voir <https://cas.uqam.ca/> si l'adresse a changé).
+
+```{r install, eval = FALSE}
+install.packages(c("ggplot2", "dplyr", "POT", "tea", "evd",
+                   "qrmdata", "qrmtools", "zoo"))
+install.packages("CASdatasets",
+                 repos = "https://dutangc.perso.math.cnrs.fr/RRepository/pub/",
+                 type = "source")
+```
+
+```{r packages}
+library(ggplot2)
+library(dplyr)
+library(POT)          # fitgpd, mrlplot, tcplot, gpd.pfshape
+library(CASdatasets)  # données besecura
+# Deux packages ne sont PAS chargés, pour éviter des conflits de noms :
+#  - 'tea' contient une fonction ggplot() (graphique de Gertensgarbe) qui
+#    masquerait ggplot2::ggplot() : on l'appelle toujours via tea::ggplot() ;
+#  - 'evd' (installé avec POT) a ses propres mrlplot() et tcplot(), avec
+#    d'autres arguments : on appelle directement evd::fgev().
+# Par prudence, on écrit aussi POT::mrlplot() et POT::tcplot() plus bas.
+
+okabe <- c("#0072B2", "#D55E00", "#009E73", "#E69F00")  # couleurs lisibles par les daltoniens
+```
+
+
+# Trois types de queues
+
+## La loi GEV
+
+La loi GEV standard est
+$H_\xi(y) = \exp\left(-(1+\xi y)_+^{-1/\xi}\right)$ pour $\xi \neq 0$ et
+$H_0(y) = \exp(-e^{-y})$. L'indice des valeurs extrêmes $\xi$ détermine le type de queue.
+
+```{r gev}
+gev_density <- function(x, xi) {
+  if (xi == 0) return(exp(-x) * exp(-exp(-x)))
+  z <- 1 + xi * x
+  out <- numeric(length(x))
+  ok <- z > 0
+  out[ok] <- z[ok]^(-1 / xi - 1) * exp(-z[ok]^(-1 / xi))
+  out
+}
+
+x <- seq(-5, 5, length.out = 1000)
+labels_gev <- c("0.5"  = "Fréchet, xi = 0,5 (queue lourde)",
+                "0"    = "Gumbel, xi = 0",
+                "-0.5" = "Weibull, xi = -0,5 (borne finie)")
+df_gev <- bind_rows(lapply(c(0.5, 0, -0.5), function(xi)
+  data.frame(x = x, density = gev_density(x, xi),
+             Loi = unname(labels_gev[as.character(xi)]))))
+
+ggplot(df_gev, aes(x, density, colour = Loi, linetype = Loi)) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = okabe[1:3]) +
+  labs(x = "y", y = "Densité", colour = NULL, linetype = NULL) +
+  theme_minimal(base_size = 13) + theme(legend.position = "top")
+```
+
+**Question 1.1.** Où se trouve la borne droite de la densité de type Weibull ? La borne gauche de celle de type Fréchet ? Reliez votre réponse au support $1 + \xi y > 0$.
+
+## La loi de Pareto généralisée
+
+La GPD $G_{\xi;\tau}(y) = 1 - (1+\xi y/\tau)_+^{-1/\xi}$ décrit les excès au-delà d'un seuil élevé.
+
+```{r gpd}
+gpd_density <- function(y, xi, tau) {
+  if (xi == 0) return(dexp(y, rate = 1 / tau))
+  z <- 1 + xi * y / tau
+  out <- numeric(length(y))
+  ok <- y >= 0 & z > 0
+  out[ok] <- z[ok]^(-1 / xi - 1) / tau
+  out
+}
+
+y_values <- seq(0, 5, length.out = 500)
+grid <- expand.grid(xi = c(-0.5, 0, 0.5), tau = c(1, 2))
+df_gpd <- bind_rows(lapply(seq_len(nrow(grid)), function(i)
+  data.frame(y = y_values, xi = grid$xi[i], tau = grid$tau[i],
+             density = gpd_density(y_values, grid$xi[i], grid$tau[i])))) %>%
+  mutate(Forme = factor(paste("xi =", xi)), Echelle = factor(paste("tau =", tau)))
+
+ggplot(df_gpd, aes(y, density, colour = Forme, linetype = Echelle)) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = okabe[1:3]) +
+  labs(x = "y", y = "Densité", colour = "Forme", linetype = "Échelle") +
+  theme_minimal(base_size = 13) + theme(legend.position = "top")
+```
+
+**Question 1.2.** Vérifiez numériquement que la GPD de paramètres $\xi = 0{,}5$ et $\tau = 1$ est une loi de Pareto $\mathcal{P}ar(\alpha, \theta)$ : trouvez $\alpha$ et $\theta$, puis comparez les deux densités.
+
+## Queues en puissance et queues exponentielles
+
+```{r loglog}
+xg <- 10^(seq(0, 4, length.out = 500))
+df_tail <- data.frame(
+  x    = rep(xg, 2),
+  tail = c(xg^(-2), exp(-xg / 200)),
+  type = rep(c("Queue de type Pareto  x^(-2)", "Queue exponentielle  exp(-x/200)"),
+             each = length(xg)))
+x_cross <- uniroot(function(z) -2 * log(z) + z / 200, c(100, 1e4))$root
+
+ggplot(df_tail, aes(x, tail, colour = type)) +
+  geom_line(linewidth = 1.2) +
+  geom_vline(xintercept = x_cross, linetype = 3) +
+  scale_x_log10() + scale_y_log10() +
+  scale_colour_manual(values = okabe[c(2, 1)]) +
+  labs(y = "Probabilité de queue 1 - F(x)", colour = NULL) +
+  theme_minimal(base_size = 13) + theme(legend.position = "top")
+```
+
+Une queue en puissance est une droite en échelle log-log. Ici, la queue exponentielle est **au-dessus** de la queue de Pareto jusqu'à $x \approx$ `r round(x_cross)` : la queue lourde finit toujours par l'emporter, mais parfois loin du cœur des données.
+
+
+# Les données Secura Re
+
+Le jeu de données `besecura` a été collecté par le réassureur Secura Re Belgium. Il
+contient 371 sinistres automobiles de 1988 à 2001, indexés, qui **dépassent tous
+1,2 million d'euros**. Toutes les probabilités calculées ci-dessous sont donc
+conditionnelles à $\{Y > 1{,}2 \text{ M EUR}\}$ : elles portent sur un « grand sinistre ».
+
+
+```{r data}
+data(besecura)
+claim  <- besecura$Loss / 1e6
+n      <- length(claim)
+nyears <- length(unique(besecura$Year))
+
+summary(claim)
+besecura %>% count(Year)
+
+plot(Loss / 1e6 ~ Year, data = besecura, log = "y", pch = 19, cex = .6,
+     xlab = "Année", ylab = "Montant du sinistre (millions EUR, échelle log)")
+```
+
+**Question 2.1.** Combien de grands sinistres survient-il en moyenne par an ? Observe-t-on une tendance évidente au cours du temps ?
+
+
+# La queue est-elle lourde ?
+
+## QQ-plots
+
+Avec $p_i = i/(n+1)$, le **QQ-plot exponentiel** représente les points $(-\ln(1-p_i),\ y_{(i)})$ et le
+**QQ-plot de Pareto** les points $(-\ln(1-p_i),\ \ln y_{(i)})$.
+
+```{r qqplots, fig.height = 4}
+pp <- (1:n) / (n + 1)
+par(mfrow = c(1, 2))
+plot(-log(1 - pp), sort(claim), pch = 19, cex = .6,
+     xlab = "Quantiles exponentiels", ylab = "Sinistres ordonnés",
+     main = "QQ-plot exponentiel")
+plot(-log(1 - pp), log(sort(claim)), pch = 19, cex = .6,
+     xlab = "Quantiles exponentiels", ylab = "log(sinistres ordonnés)",
+     main = "QQ-plot de Pareto")
+par(mfrow = c(1, 1))
+```
+
+**Question 3.1.** Le QQ-plot exponentiel est-il linéaire, convexe ou concave ? Qu'en déduisez-vous sur la queue ? La partie supérieure du QQ-plot de Pareto est-elle à peu près linéaire ?
+
+## Fonction d'excès moyen
+
+La fonction d'excès moyen empirique
+$\hat e_n(u) = \sum_i (y_i - u)\,\mathrm{I}[y_i > u] \,/\, \#\{y_i > u\}$
+est croissante pour une queue lourde. Pour une GPD, $e(u)$ est **linéaire** en $u$ : on cherche le seuil au-delà duquel le graphique est à peu près linéaire.
+
+```{r mrl}
+POT::mrlplot(claim, u.range = c(min(claim), quantile(claim, 0.97)), nt = 200,
+             col = c("grey50", "black", "grey50"))
+```
+
+## Graphique de Hill
+
+Pour $\xi > 0$, l'estimateur de Hill basé sur les $k$ plus grands sinistres est
+$\hat\xi^H_k = \frac1k\sum_{i=1}^k \ln y_{(n-i+1)} - \ln y_{(n-k)}$, avec un écart-type approximatif $\hat\xi^H_k / \sqrt{k}$.
+
+```{r hill}
+xs   <- sort(claim, decreasing = TRUE)
+kk   <- 5:300
+hill <- sapply(kk, function(k) mean(log(xs[1:k])) - log(xs[k + 1]))
+
+plot(kk, hill, type = "l", lwd = 2, ylim = c(0, 0.8),
+     xlab = "k (nombre de statistiques d'ordre supérieures)",
+     ylab = "Estimateur de Hill de xi")
+lines(kk, hill * (1 + 1.96 / sqrt(kk)), lty = 3)
+lines(kk, hill * (1 - 1.96 / sqrt(kk)), lty = 3)
+```
+
+**Question 3.2.** Pour quelles valeurs de $k$ le graphique de Hill est-il raisonnablement stable ? Quelle valeur de $\xi$ suggère-t-il ? À quel seuil $u = y_{(n-k)}$ cela correspond-il ?
+
+
+# Choix du seuil
+
+Au-delà d'un seuil valide, la forme $\hat\xi(u)$ et l'échelle modifiée $\hat\tau(u) - \hat\xi u$ doivent être à peu près constantes (propriété de stabilité par rapport au seuil).
+
+```{r tcplot, fig.height = 4}
+par(mfrow = c(1, 2))
+POT::tcplot(claim, u.range = c(1.5, 4), nt = 40)
+par(mfrow = c(1, 1))
+```
+
+Le graphique de Gertensgarbe détecte une rupture dans les écarts entre sinistres ordonnés :
+
+```{r gertensgarbe}
+gg <- tea::ggplot(claim)
+gg$threshold   # seuil(s) suggéré(s)
+gg$k0          # nombre de dépassements
+gg$p.values
+1 / gg$tail.index   # tail.index est l'estimateur de Hill de alpha = 1/xi
+```
+
+**Notre choix.** En combinant les diagnostics, on retient $u = 2{,}5$ M EUR :
+
+- la fonction d'excès moyen est à peu près plate jusqu'à 2,5, puis croissante ;
+- le graphique de Hill est stable autour de 0,27–0,30 pour $k$ entre 50 et 150 ;
+- $\hat\xi(u)$ est à peu près stable entre 2,25 et 2,9 ;
+- le seuil de Gertensgarbe se situe à l'extrémité supérieure de cette zone.
+
+```{r threshold}
+u   <- 2.5
+N_u <- sum(claim > u)
+N_u
+```
+
+
+# Ajustement de la GPD
+
+```{r fit}
+fit <- fitgpd(claim, threshold = u, est = "mle")
+fit
+
+tau_hat <- fit$fitted.values[["scale"]]
+xi_hat  <- fit$fitted.values[["shape"]]
+Fbar_u  <- N_u / n          # estimation de P(Y > u)
+```
+
+Les écarts-types fournis par `fitgpd` découlent de la normalité asymptotique de l'estimateur du maximum de vraisemblance. On en déduit des intervalles de confiance de Wald à 95 % : $\hat\xi \pm 1{,}96\,\widehat{\mathrm{se}}(\hat\xi)$ et $\hat\tau \pm 1{,}96\,\widehat{\mathrm{se}}(\hat\tau)$.
+
+```{r wald}
+se <- fit$std.err
+ic_wald <- rbind(
+  shape = xi_hat  + c(-1, 1) * qnorm(0.975) * se[["shape"]],
+  scale = tau_hat + c(-1, 1) * qnorm(0.975) * se[["scale"]])
+colnames(ic_wald) <- c("borne_inf", "borne_sup")
+round(ic_wald, 3)
+```
+
+Avec seulement `r N_u` excès, ces intervalles reposent sur une approximation asymptotique : ils sont à interpréter avec prudence.
+
+**Question 5.1.** La variance d'un grand sinistre est-elle finie selon le modèle ajusté ? Peut-on exclure une variance infinie au niveau 95 % ?
+
+## Qualité de l'ajustement
+
+`npy` est le nombre moyen d'observations par an : les périodes de retour du quatrième graphique sont ainsi exprimées en **années**.
+
+```{r diagnostics, fig.height = 7}
+par(mfrow = c(2, 2))
+plot(fit, npy = n / nyears)
+par(mfrow = c(1, 1))
+```
+
+**Question 5.2.** Commentez le QQ-plot et le graphique des niveaux de retour. Où l'ajustement est-il le moins fiable ?
+
+
+# Mesures de risque
+
+Pour $p \geq F(u)$ et $\xi < 1$ :
+$$
+\mathrm{VaR}_p = u + \frac{\tau}{\xi}\left(\left(\frac{1-p}{\bar F(u)}\right)^{-\xi} - 1\right),
+\qquad
+\mathrm{ES}_p = \frac{\mathrm{VaR}_p}{1-\xi} + \frac{\tau - \xi u}{1-\xi}.
+$$
+
+```{r risk}
+VaR_gpd <- function(p, u, tau, xi, Fbar_u)
+  u + tau / xi * (((1 - p) / Fbar_u)^(-xi) - 1)
+
+ES_gpd <- function(p, u, tau, xi, Fbar_u)
+  VaR_gpd(p, u, tau, xi, Fbar_u) / (1 - xi) + (tau - xi * u) / (1 - xi)
+
+p_levels <- c(0.95, 0.99, 0.995)
+risk <- data.frame(
+  niveau             = paste0(100 * p_levels, "%"),
+  quantile_empirique = unname(quantile(claim, p_levels)),
+  VaR_GPD            = VaR_gpd(p_levels, u, tau_hat, xi_hat, Fbar_u),
+  ES_GPD             = ES_gpd(p_levels, u, tau_hat, xi_hat, Fbar_u))
+knitr::kable(risk, digits = 2,
+             caption = "En millions d'euros, pour un sinistre supérieur à 1,2 M EUR")
+```
+
+## Niveaux de retour et PML
+
+Le montant de sinistre dépassé en moyenne une fois tous les $T$ ans est
+$x_T = u + \frac{\tau}{\xi}\left((\lambda_u T)^{\xi} - 1\right)$, où $\lambda_u$ est le nombre moyen d'excès de $u$ par an.
+
+```{r return-levels}
+lambda_u <- N_u / nyears
+return_level <- function(T) u + tau_hat / xi_hat * ((lambda_u * T)^xi_hat - 1)
+data.frame(T = c(10, 50, 100), x_T = round(return_level(c(10, 50, 100)), 2))
+max(claim)
+```
+
+Le niveau de retour à 100 ans est un candidat naturel pour le sinistre maximum probable (PML). Il se situe bien au-delà du plus grand sinistre observé, ce que la distribution empirique ne peut jamais donner.
+
+## Sensibilité au seuil
+
+```{r var-threshold}
+u_grid <- seq(1.6, 3.6, by = 0.05)
+var_u <- sapply(u_grid, function(v) {
+  f <- fitgpd(claim, threshold = v, est = "mle")
+  VaR_gpd(0.995, v, f$fitted.values[["scale"]], f$fitted.values[["shape"]],
+          mean(claim > v))
+})
+plot(u_grid, var_u, type = "l", lwd = 2, xlab = "Seuil u (millions EUR)",
+     ylab = "VaR 99,5 % (millions EUR)")
+abline(v = u, lty = 2)
+abline(h = max(claim), lty = 3)
+```
+
+**Question 6.1.** De combien la VaR 99,5 % estimée varie-t-elle avec le seuil ? Comment présenteriez-vous ce risque de modèle à un responsable ?
+
+
+# Tarification de tranches en excédent de sinistre
+
+Une tranche « $L$ xs $d$ » paie $\min((Y-d)_+, L)$ par sinistre. Avec une queue GPD au-delà de $u$ et $d \geq u$ :
+$$
+\mathrm{E}[(Y-d)_+] = \bar F(u)\left(1 + \xi\frac{d-u}{\tau}\right)^{-1/\xi}\frac{\tau + \xi(d-u)}{1-\xi},
+\qquad
+\mathrm{E}[\min((Y-d)_+, L)] = \mathrm{E}[(Y-d)_+] - \mathrm{E}[(Y-d-L)_+].
+$$
+Le **burning cost** est l'alternative purement empirique : ce que la tranche aurait payé, en moyenne, sur les sinistres passés.
+
+```{r xl}
+stop_loss <- function(d)
+  Fbar_u * (1 + xi_hat * (d - u) / tau_hat)^(-1 / xi_hat) *
+    (tau_hat + xi_hat * (d - u)) / (1 - xi_hat)
+
+layer_gpd <- function(d, L) stop_loss(d) - if (is.finite(L)) stop_loss(d + L) else 0
+layer_emp <- function(d, L) mean(pmin(pmax(claim - d, 0), L))
+
+lambda <- n / nyears     # grands sinistres par an
+layers <- data.frame(priorite = c(3, 5, 10), portee = c(2, 5, Inf))
+layers$burning_cost_par_sinistre <- mapply(layer_emp, layers$priorite, layers$portee)
+layers$GPD_par_sinistre          <- mapply(layer_gpd, layers$priorite, layers$portee)
+layers$burning_cost_annuel       <- lambda * layers$burning_cost_par_sinistre
+layers$GPD_annuel                <- lambda * layers$GPD_par_sinistre
+knitr::kable(layers, digits = 4, caption = "En millions d'euros")
+```
+
+**Question 7.1.** Pourquoi le burning cost de la tranche « illimitée xs 10 » est-il nul ? Un réassureur accepterait-il de la couvrir gratuitement ?
+
+**Question 7.2.** Calculez la probabilité qu'au moins un sinistre dépasse 10 M EUR au cours d'une année donnée, en supposant un nombre de grands sinistres de Poisson. *Indice :* le nombre de sinistres supérieurs à 10 M EUR suit une loi de Poisson de moyenne $\lambda_u\, \bar F_u(10 - u)$.
+
+```{r q72, eval = FALSE}
+# Votre code ici
+```
+
+
+# Maxima par bloc : pourquoi pas ?
+
+Le théorème de Fisher–Tippett suggère d'ajuster une GEV aux maxima annuels.
+
+```{r block-maxima}
+annual_max <- tapply(claim, besecura$Year, max)
+annual_max
+fit_gev <- evd::fgev(annual_max)
+fit_gev
+```
+
+**Question 8.1.** Combien d'observations cet ajustement utilise-t-il, comparé à l'ajustement POT ? Comparez l'estimation de $\xi$ et son écart-type aux résultats POT.
+
+
+
